@@ -28,7 +28,7 @@ def run(csv_path: Path, *args: str) -> int:
 
 
 def read_rows(path: Path) -> list[dict[str, str]]:
-    with path.open(newline="") as f:
+    with path.open(newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
 
@@ -291,15 +291,45 @@ def test_malformed_zero_byte_file_is_treated_as_empty(
             "line 2: too many fields",
             id="long-row",
         ),
+        pytest.param(
+            # Rejected, because saving would silently drop the extra column.
+            "id,description,priority,status,notes\n1,task,low,open,keep me\n",
+            "malformed header, unexpected column(s): 'notes'",
+            id="unexpected-column",
+        ),
+        pytest.param(
+            "id,description,priority,status,status\n1,task,low,open,done\n",
+            "malformed header, duplicate column(s): status",
+            id="duplicate-column",
+        ),
+        pytest.param(
+            HEADER + "1,a,low,open\n2,b,low,open\n1,c,low,open\n",
+            "line 4: duplicate id 1 (also on line 2)",
+            id="duplicate-id",
+        ),
+        pytest.param(
+            HEADER + "1," + "x" * 200_000 + ",low,open\n",
+            "line 2: invalid CSV: field larger than field limit (131072)",
+            id="field-too-large",
+        ),
+        pytest.param(
+            # cp1252/Latin-1 bytes, as older versions wrote on Windows.
+            HEADER.encode() + b"1,caf\xe9,low,open\n",
+            "not valid UTF-8 text",
+            id="not-utf8",
+        ),
     ],
 )
 def test_malformed_csv_reports_error(
     csv_path: Path,
     capsys: pytest.CaptureFixture[str],
-    content: str,
+    content: str | bytes,
     message: str,
 ) -> None:
-    csv_path.write_text(content)
+    if isinstance(content, bytes):
+        csv_path.write_bytes(content)
+    else:
+        csv_path.write_text(content, encoding="utf-8")
 
     assert run(csv_path, "list") == 1
 
@@ -331,6 +361,99 @@ def test_malformed_csv_errors_and_is_not_overwritten(
     assert csv_path.read_text() == original
 
 
+# --- encoding ---------------------------------------------------------------
+# Files are always UTF-8, whatever the platform's default encoding is.
+
+
+def test_add_non_ascii_description_is_saved_as_utf8(
+    csv_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    description = "Tea ☕, café, 日本語 🎉"
+
+    assert run(csv_path, "add", description) == 0
+
+    assert description.encode("utf-8") in csv_path.read_bytes()
+    assert load_todos(csv_path)[0].description == description
+
+
+def test_utf8_file_lists_without_mojibake(
+    csv_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path.write_text(HEADER + "1,café,low,open\n", encoding="utf-8")
+
+    run(csv_path, "list")
+
+    assert capsys.readouterr().out.splitlines()[-1] == " 1  open    low       café"
+
+
+def test_utf8_bom_from_excel_is_accepted(csv_path: Path) -> None:
+    csv_path.write_bytes(b"\xef\xbb\xbf" + HEADER.encode() + b"1,task,low,open\n")
+
+    assert load_todos(csv_path) == [Todo(1, "task", "low", "open")]
+
+    # Saving writes plain UTF-8 without the BOM.
+    run(csv_path, "done", "1")
+    assert csv_path.read_bytes().startswith(b"id,")
+
+
+# --- saving -----------------------------------------------------------------
+
+
+def test_save_leaves_no_temp_files(csv_path: Path) -> None:
+    run(csv_path, "add", "one")
+    run(csv_path, "done", "1")
+
+    assert [p.name for p in csv_path.parent.iterdir()] == ["todos.csv"]
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, OSError(28, "No space left")])
+def test_interrupted_save_keeps_old_file(
+    csv_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException | type[BaseException],
+) -> None:
+    run(csv_path, "add", "important", "-p", "high")
+    original = csv_path.read_bytes()
+
+    def fail(*_args: object) -> None:
+        raise exc
+
+    monkeypatch.setattr(csv.DictWriter, "writerow", fail)
+    if isinstance(exc, OSError):
+        # OSErrors become a clean TodoError: exit code 1.
+        assert run(csv_path, "add", "new") == 1
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run(csv_path, "add", "new")
+
+    assert csv_path.read_bytes() == original
+    assert [p.name for p in csv_path.parent.iterdir()] == ["todos.csv"]
+
+
+# --- file system errors -----------------------------------------------------
+
+
+@pytest.mark.parametrize("args", [("list",), ("add", "x")])
+def test_path_is_a_directory_errors_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], args: tuple[str, ...]
+) -> None:
+    assert run(tmp_path, *args) == 1
+
+    assert capsys.readouterr().err.startswith(f"error: {tmp_path}: cannot read file: ")
+
+
+def test_parent_is_a_file_errors_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    path = blocker / "todos.csv"
+
+    assert run(path, "add", "x") == 1
+
+    assert capsys.readouterr().err.startswith(f"error: {path}: cannot write file: ")
+
+
 # --- end-to-end via the installed entry point -------------------------------
 
 
@@ -360,6 +483,18 @@ def test_cli_subprocess_error_exit_code(csv_path: Path) -> None:
     assert result.returncode == 1
     assert result.stderr == "error: No todo with id 7\n"
     assert result.stdout == ""
+
+
+def test_cli_subprocess_non_ascii_output_does_not_crash(csv_path: Path) -> None:
+    # Piped stdout may use a legacy encoding (cp1252 on Windows) that has no
+    # emoji; output falls back to backslash escapes instead of crashing.
+    added = cli(csv_path, "add", "tea ☕")
+    listed = cli(csv_path, "list")
+
+    assert (added.returncode, listed.returncode) == (0, 0)
+    assert added.stderr == listed.stderr == ""
+    assert "tea" in listed.stdout
+    assert load_todos(csv_path)[0].description == "tea ☕"
 
 
 def test_cli_subprocess_malformed_csv_has_no_traceback(csv_path: Path) -> None:
