@@ -8,6 +8,7 @@ in `test_storage.py`; here the focus is command behavior and output.
 """
 
 import csv
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -365,3 +366,19 @@ def test_cli_subprocess_malformed_csv_has_no_traceback(csv_path: Path) -> None:
 
     assert result.returncode == 1
     assert result.stderr == f"error: {csv_path}: line 2: invalid id 'abc'\n"
+
+
+@pytest.mark.filterwarnings("ignore:.*found in sys.modules:RuntimeWarning")
+def test_running_cli_module_as_script_exits_with_main_status(
+    csv_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Run `python -m mini_todolist.cli` in-process so coverage sees the guard.
+    monkeypatch.setattr(
+        sys, "argv", ["mini-todolist", "--path", str(csv_path), "done", "7"]
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module("mini_todolist.cli", run_name="__main__")
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err == "error: No todo with id 7\n"
