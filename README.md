@@ -13,6 +13,20 @@ uv run mini-todolist reopen 1                             # mark item #1 open ag
 uv run mini-todolist --path ./todos.csv list              # use a different CSV file
 ```
 
+## Project layout
+
+```
+src/mini_todolist/
+  models.py    Todo dataclass, allowed priorities/statuses, TodoError, pure helpers (no I/O)
+  storage.py   CSV loading with validation, atomic saving, default file location
+  cli.py       argparse commands, table output, `main` entry point
+  __init__.py  re-exports the public API
+tests/
+  test_models.py  test_storage.py  test_cli.py  conftest.py
+```
+
+Dependencies point one way: `cli` → `storage` → `models`.
+
 ## Development
 
 ### Prerequisites
@@ -32,7 +46,7 @@ uv sync    # creates .venv and installs the package plus dev tools (pytest, ruff
 
 ### Testing
 
-Tests live in `tests/` and run with pytest:
+Tests live in `tests/` (one file per layer: models, storage, cli) and run with pytest:
 
 ```sh
 uv run pytest                                      # run the whole suite
