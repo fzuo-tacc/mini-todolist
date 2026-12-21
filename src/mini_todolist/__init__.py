@@ -9,6 +9,7 @@ from pathlib import Path
 DEFAULT_PATH = Path.home() / ".mini-todolist.csv"
 PRIORITIES = ("high", "medium", "low")
 PRIORITY_RANK = {name: rank for rank, name in enumerate(PRIORITIES)}
+STATUSES = ("open", "done")
 FIELDS = ("id", "description", "priority", "status")
 
 
@@ -25,19 +26,45 @@ class Todo:
 
 
 def load_todos(path: Path) -> list[Todo]:
-    """Read all todos from the CSV at `path`; a missing file means no todos."""
+    """Read all todos from the CSV at `path`; a missing or empty file means no todos.
+
+    Raises TodoError if the file is malformed, naming the file and line.
+    """
     if not path.exists():
         return []
     with path.open(newline="") as f:
-        return [
-            Todo(
-                id=int(row["id"]),
-                description=row["description"],
-                priority=row["priority"],
-                status=row["status"],
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            return []
+        missing = [name for name in FIELDS if name not in reader.fieldnames]
+        if missing:
+            raise TodoError(
+                f"{path}: malformed header, missing column(s): {', '.join(missing)}"
             )
-            for row in csv.DictReader(f)
-        ]
+        return [parse_row(row, f"{path}: line {reader.line_num}") for row in reader]
+
+
+def parse_row(row: dict[str | None, str | None], where: str) -> Todo:
+    """Turn one CSV row into a Todo, or raise TodoError describing the problem."""
+    if None in row:
+        raise TodoError(f"{where}: too many fields")
+    values = {name: row[name] for name in FIELDS}
+    if None in values.values():
+        raise TodoError(f"{where}: too few fields")
+    try:
+        todo_id = int(values["id"])
+    except ValueError:
+        raise TodoError(f"{where}: invalid id {values['id']!r}") from None
+    if values["priority"] not in PRIORITIES:
+        raise TodoError(f"{where}: invalid priority {values['priority']!r}")
+    if values["status"] not in STATUSES:
+        raise TodoError(f"{where}: invalid status {values['status']!r}")
+    return Todo(
+        id=todo_id,
+        description=values["description"],
+        priority=values["priority"],
+        status=values["status"],
+    )
 
 
 def save_todos(path: Path, todos: list[Todo]) -> None:
