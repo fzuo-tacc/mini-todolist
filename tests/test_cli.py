@@ -1,9 +1,10 @@
-"""Tests for the mini-todolist commands.
+"""Tests for the mini-todolist commands in `mini_todolist.cli`.
 
 Most tests call `main(argv)` directly and read output with `capsys`; a couple
 run the CLI in a subprocess to check the real entry point end to end. Every
 test passes `--path` pointing into `tmp_path` so the real
-`~/.mini-todolist.csv` is never touched.
+`~/.mini-todolist.csv` is never touched. Parsing and saving details are tested
+in `test_storage.py`; here the focus is command behavior and output.
 """
 
 import csv
@@ -12,15 +13,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import HEADER
 
-from mini_todolist import Todo, TodoError, load_todos, main, save_todos
-
-HEADER = "id,description,priority,status\n"
-
-
-@pytest.fixture
-def csv_path(tmp_path: Path) -> Path:
-    return tmp_path / "todos.csv"
+from mini_todolist import Todo, load_todos, main, save_todos
+from mini_todolist.cli import format_table
 
 
 def run(csv_path: Path, *args: str) -> int:
@@ -81,6 +77,14 @@ def test_add_rejects_invalid_priority(csv_path: Path) -> None:
     assert not csv_path.exists()
 
 
+def test_add_non_ascii_description(csv_path: Path) -> None:
+    description = "Tea ☕, café, 日本語 🎉"
+
+    assert run(csv_path, "add", description) == 0
+
+    assert load_todos(csv_path)[0].description == description
+
+
 # --- list -------------------------------------------------------------------
 
 
@@ -125,6 +129,36 @@ def test_list_empty_file_with_header_only(
     assert run(csv_path, "list") == 0
 
     assert capsys.readouterr().out == "No todos.\n"
+
+
+def test_list_missing_csv_says_no_todos_and_creates_nothing(
+    csv_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(csv_path, "list") == 0
+
+    assert capsys.readouterr().out == "No todos.\n"
+    assert not csv_path.exists()
+
+
+def test_list_utf8_file_without_mojibake(
+    csv_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path.write_text(HEADER + "1,café,low,open\n", encoding="utf-8")
+
+    run(csv_path, "list")
+
+    assert capsys.readouterr().out.splitlines()[-1] == " 1  open    low       café"
+
+
+def test_format_table_aligns_columns() -> None:
+    table = format_table([Todo(1, "a", "low"), Todo(10, "longer one", "high", "done")])
+
+    assert table == (
+        "ID  Status  Priority  Description\n"
+        "--  ------  --------  -----------\n"
+        " 1  open    low       a\n"
+        "10  done    high      longer one"
+    )
 
 
 # --- priority ---------------------------------------------------------------
@@ -208,15 +242,6 @@ def test_reopen_unknown_id_errors(
 # --- CSV does not exist yet -------------------------------------------------
 
 
-def test_missing_csv_list_says_no_todos_and_creates_nothing(
-    csv_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert run(csv_path, "list") == 0
-
-    assert capsys.readouterr().out == "No todos.\n"
-    assert not csv_path.exists()
-
-
 def test_missing_csv_add_creates_file_and_parent_dirs(tmp_path: Path) -> None:
     path = tmp_path / "nested" / "dir" / "todos.csv"
 
@@ -237,112 +262,20 @@ def test_missing_csv_id_commands_error_and_create_nothing(
     assert not csv_path.exists()
 
 
-# --- malformed CSV ----------------------------------------------------------
-# `load_todos` validates the file and raises TodoError, so every command reports
-# a malformed CSV as `error: <path>...` on stderr with exit code 1.
+# --- errors reported by storage ---------------------------------------------
+# Storage raises TodoError; `main` turns it into `error: ...` on stderr, exit 1.
 
 
-def test_malformed_zero_byte_file_is_treated_as_empty(
+def test_malformed_csv_reports_error(
     csv_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    csv_path.write_text("")
-
-    assert run(csv_path, "list") == 0
-
-    assert capsys.readouterr().out == "No todos.\n"
-
-
-@pytest.mark.parametrize(
-    ("content", "message"),
-    [
-        pytest.param(
-            "id,description,priority\n1,task,low\n",
-            "malformed header, missing column(s): status",
-            id="missing-column",
-        ),
-        pytest.param(
-            # Without a header the first data row is taken as the field names.
-            "1,task,low,open\n2,other,high,open\n",
-            "malformed header, missing column(s): id, description, priority, status",
-            id="no-header",
-        ),
-        pytest.param(
-            HEADER + "1,task,low,open\nabc,task,low,open\n",
-            "line 3: invalid id 'abc'",
-            id="non-integer-id",
-        ),
-        pytest.param(
-            HEADER + "1,task,urgent,open\n",
-            "line 2: invalid priority 'urgent'",
-            id="unknown-priority",
-        ),
-        pytest.param(
-            HEADER + "1,task,low,closed\n",
-            "line 2: invalid status 'closed'",
-            id="unknown-status",
-        ),
-        pytest.param(
-            HEADER + "1,task,low\n",
-            "line 2: too few fields",
-            id="short-row",
-        ),
-        pytest.param(
-            HEADER + "1,eggs, milk,low,open\n",
-            "line 2: too many fields",
-            id="long-row",
-        ),
-        pytest.param(
-            # Rejected, because saving would silently drop the extra column.
-            "id,description,priority,status,notes\n1,task,low,open,keep me\n",
-            "malformed header, unexpected column(s): 'notes'",
-            id="unexpected-column",
-        ),
-        pytest.param(
-            "id,description,priority,status,status\n1,task,low,open,done\n",
-            "malformed header, duplicate column(s): status",
-            id="duplicate-column",
-        ),
-        pytest.param(
-            HEADER + "1,a,low,open\n2,b,low,open\n1,c,low,open\n",
-            "line 4: duplicate id 1 (also on line 2)",
-            id="duplicate-id",
-        ),
-        pytest.param(
-            HEADER + "1," + "x" * 200_000 + ",low,open\n",
-            "line 2: invalid CSV: field larger than field limit (131072)",
-            id="field-too-large",
-        ),
-        pytest.param(
-            # cp1252/Latin-1 bytes, as older versions wrote on Windows.
-            HEADER.encode() + b"1,caf\xe9,low,open\n",
-            "not valid UTF-8 text",
-            id="not-utf8",
-        ),
-    ],
-)
-def test_malformed_csv_reports_error(
-    csv_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    content: str | bytes,
-    message: str,
-) -> None:
-    if isinstance(content, bytes):
-        csv_path.write_bytes(content)
-    else:
-        csv_path.write_text(content, encoding="utf-8")
+    csv_path.write_text(HEADER + "1,task,urgent,open\n")
 
     assert run(csv_path, "list") == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == f"error: {csv_path}: {message}\n"
-
-
-def test_malformed_load_todos_raises_todo_error(csv_path: Path) -> None:
-    csv_path.write_text(HEADER + "abc,task,low,open\n")
-
-    with pytest.raises(TodoError, match="invalid id 'abc'"):
-        load_todos(csv_path)
+    assert captured.err == f"error: {csv_path}: line 2: invalid priority 'urgent'\n"
 
 
 @pytest.mark.parametrize(
@@ -359,78 +292,6 @@ def test_malformed_csv_errors_and_is_not_overwritten(
 
     assert "invalid priority 'urgent'" in capsys.readouterr().err
     assert csv_path.read_text() == original
-
-
-# --- encoding ---------------------------------------------------------------
-# Files are always UTF-8, whatever the platform's default encoding is.
-
-
-def test_add_non_ascii_description_is_saved_as_utf8(
-    csv_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    description = "Tea ☕, café, 日本語 🎉"
-
-    assert run(csv_path, "add", description) == 0
-
-    assert description.encode("utf-8") in csv_path.read_bytes()
-    assert load_todos(csv_path)[0].description == description
-
-
-def test_utf8_file_lists_without_mojibake(
-    csv_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    csv_path.write_text(HEADER + "1,café,low,open\n", encoding="utf-8")
-
-    run(csv_path, "list")
-
-    assert capsys.readouterr().out.splitlines()[-1] == " 1  open    low       café"
-
-
-def test_utf8_bom_from_excel_is_accepted(csv_path: Path) -> None:
-    csv_path.write_bytes(b"\xef\xbb\xbf" + HEADER.encode() + b"1,task,low,open\n")
-
-    assert load_todos(csv_path) == [Todo(1, "task", "low", "open")]
-
-    # Saving writes plain UTF-8 without the BOM.
-    run(csv_path, "done", "1")
-    assert csv_path.read_bytes().startswith(b"id,")
-
-
-# --- saving -----------------------------------------------------------------
-
-
-def test_save_leaves_no_temp_files(csv_path: Path) -> None:
-    run(csv_path, "add", "one")
-    run(csv_path, "done", "1")
-
-    assert [p.name for p in csv_path.parent.iterdir()] == ["todos.csv"]
-
-
-@pytest.mark.parametrize("exc", [KeyboardInterrupt, OSError(28, "No space left")])
-def test_interrupted_save_keeps_old_file(
-    csv_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    exc: BaseException | type[BaseException],
-) -> None:
-    run(csv_path, "add", "important", "-p", "high")
-    original = csv_path.read_bytes()
-
-    def fail(*_args: object) -> None:
-        raise exc
-
-    monkeypatch.setattr(csv.DictWriter, "writerow", fail)
-    if isinstance(exc, OSError):
-        # OSErrors become a clean TodoError: exit code 1.
-        assert run(csv_path, "add", "new") == 1
-    else:
-        with pytest.raises(KeyboardInterrupt):
-            run(csv_path, "add", "new")
-
-    assert csv_path.read_bytes() == original
-    assert [p.name for p in csv_path.parent.iterdir()] == ["todos.csv"]
-
-
-# --- file system errors -----------------------------------------------------
 
 
 @pytest.mark.parametrize("args", [("list",), ("add", "x")])
@@ -454,7 +315,7 @@ def test_parent_is_a_file_errors_cleanly(
     assert capsys.readouterr().err.startswith(f"error: {path}: cannot write file: ")
 
 
-# --- end-to-end via the installed entry point -------------------------------
+# --- end-to-end via the real entry point ------------------------------------
 
 
 def cli(csv_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
